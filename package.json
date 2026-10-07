@@ -1,0 +1,9 @@
+{
+  "name": "markdown-to-word-docx-rendering",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Optional local Mermaid rendering tools for Word conversion",
+  "devDependencies": {
+    "@mermaid-js/mermaid-cli": "11.17.0"
+  }
+}
