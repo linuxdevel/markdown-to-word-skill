@@ -4,6 +4,6 @@
   "version": "1.0.0",
   "description": "Optional local Mermaid rendering tools for Word conversion",
   "devDependencies": {
-    "@mermaid-js/mermaid-cli": "11.17.0"
+    "@mermaid-js/mermaid-cli": "12.2.0"
   }
 }
