@@ -275,11 +275,14 @@ def add_markdown_file(doc: Document, path: Path, mermaid_cli: str = 'mmdc'):
     language = ''
     opening_line = 0
     code_buffer: List[str] = []
+    list_indents: List[int] = []  # indent of each open list level, outermost first
     i = 0
 
     while i < len(lines):
         line = lines[i]
         stripped = line.strip()
+        if not in_code and stripped and not re.match(r'^([-*+]|\d+[.)])\s+', stripped):
+            list_indents = []  # any other block ends the list; blank lines do not
 
         if in_code:
             if re.fullmatch(re.escape(fence[0]) + '{' + str(len(fence)) + ',}', stripped):
@@ -343,16 +346,12 @@ def add_markdown_file(doc: Document, path: Path, mermaid_cli: str = 'mmdc'):
             continue
 
         bullet = re.match(r'^[-*+]\s+(.*)$', stripped)
-        if bullet:
-            p = doc.add_paragraph(style='List Bullet')
-            add_inline_markdown(p, bullet.group(1))
-            i += 1
-            continue
-
-        numbered = re.match(r'^\d+[.)]\s+(.*)$', stripped)
-        if numbered:
-            p = doc.add_paragraph(style='List Number')
-            add_inline_markdown(p, numbered.group(1))
+        numbered = None if bullet else re.match(r'^\d+[.)]\s+(.*)$', stripped)
+        if bullet or numbered:
+            level = list_level(list_indents, line)
+            base = 'List Bullet' if bullet else 'List Number'
+            p = doc.add_paragraph(style=base if level == 0 else f'{base} {level + 1}')
+            add_inline_markdown(p, (bullet or numbered).group(1))
             i += 1
             continue
 
@@ -371,6 +370,23 @@ def add_markdown_file(doc: Document, path: Path, mermaid_cli: str = 'mmdc'):
             raise SystemExit(f'{path}:{opening_line}: Unclosed Mermaid fence.')
         p = doc.add_paragraph(style='Code Block')
         p.add_run('\n'.join(code_buffer))
+
+
+MAX_LIST_LEVEL = 2  # Word's built-in 'List Bullet 3' / 'List Number 3'
+
+
+def list_level(list_indents: List[int], line: str) -> int:
+    """Nesting level of a list item from its indent, relative to the open list levels.
+
+    A deeper indent than the current level opens a new level, so both 2-space bullets
+    and 3-space items under "1. " nest by one. Updates list_indents in place.
+    """
+    indent = len(line.expandtabs(4)) - len(line.expandtabs(4).lstrip())
+    while list_indents and list_indents[-1] > indent:
+        list_indents.pop()
+    if not list_indents or list_indents[-1] < indent:
+        list_indents.append(indent)
+    return min(len(list_indents) - 1, MAX_LIST_LEVEL)
 
 
 def build_doc(args):

@@ -32,7 +32,7 @@ python scripts/md_to_docx.py input.md --output output.docx --title "My Document"
 Python packages:
 
 ```bash
-pip install python-docx markdown-it-py
+pip install -r requirements.txt
 ```
 
 The script currently uses its own line-oriented Markdown parser.
