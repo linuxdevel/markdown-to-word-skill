@@ -16,7 +16,7 @@ from docx import Document
 
 SCRIPT = Path(__file__).parents[1] / 'scripts' / 'md_to_docx.py'
 sys.path.insert(0, str(SCRIPT.parent))
-import md_to_docx as converter
+import md_to_docx as converter  # noqa: E402
 
 
 def png(width=20, height=10):
@@ -73,7 +73,8 @@ def test_image_fits_page_without_distortion(tmp_path, size):
     path = source(tmp_path, '```mermaid\ngraph TD\n  A --> B\n```')
     doc = Document()
     converter.configure_styles(doc)
-    with patch('shutil.which', return_value='/tools/mmdc'), patch('subprocess.run', side_effect=render_stub([], png(*size))):
+    stub = render_stub([], png(*size))
+    with patch('shutil.which', return_value='/tools/mmdc'), patch('subprocess.run', side_effect=stub):
         converter.add_markdown_file(doc, path)
     assert len(doc.inline_shapes) == 1
     shape = doc.inline_shapes[0]
@@ -119,9 +120,9 @@ def test_render_errors_are_sanitized_and_cleaned_up(tmp_path, failure):
             Path(command[command.index('-o') + 1]).write_bytes(b'not an image')
         return subprocess.CompletedProcess(command, 0)
 
-    with patch('shutil.which', return_value='/tools/mmdc'), patch('subprocess.run', side_effect=fail):
-        with pytest.raises(SystemExit, match=r'example.md:1.*Mermaid') as error:
-            converter.add_markdown_file(doc, path)
+    with patch('shutil.which', return_value='/tools/mmdc'), patch('subprocess.run', side_effect=fail), \
+            pytest.raises(SystemExit, match=r'example.md:1.*Mermaid') as error:
+        converter.add_markdown_file(doc, path)
     assert 'PRIVATE-DIAGRAM-CONTENT' not in str(error.value)
     assert paths and all(not p.exists() for p in paths)
 
@@ -137,7 +138,8 @@ def test_multiple_inputs_and_cli_override(tmp_path):
     args = argparse.Namespace(inputs=[str(path), str(path)], output=str(tmp_path / 'combined.docx'),
                               title=None, author=None, version=None, classification=None,
                               toc=False, mermaid_cli='/approved/mmdc')
-    with patch('shutil.which', return_value='/approved/mmdc') as which, patch('subprocess.run', side_effect=render_stub([])):
+    with patch('shutil.which', return_value='/approved/mmdc') as which, \
+            patch('subprocess.run', side_effect=render_stub([])):
         output = converter.build_doc(args)
     assert which.call_args.args == ('/approved/mmdc',)
     assert len(Document(output).inline_shapes) == 2
@@ -168,7 +170,8 @@ def test_shorter_fence_inside_code_is_preserved(tmp_path):
     assert doc.paragraphs[1].text == 'After'
 
 
-@pytest.mark.skipif(not os.environ.get('MERMAID_SMOKE_CLI'), reason='Set MERMAID_SMOKE_CLI for an approved local renderer')
+@pytest.mark.skipif(not os.environ.get('MERMAID_SMOKE_CLI'),
+                    reason='Set MERMAID_SMOKE_CLI for an approved local renderer')
 def test_real_mermaid_smoke(tmp_path):
     path = source(tmp_path, '# Synthetic smoke test\n```mermaid\ngraph TD\n  A --> B\n```\nAfter')
     args = argparse.Namespace(inputs=[str(path)], output=str(tmp_path / 'smoke.docx'),

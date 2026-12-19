@@ -1,0 +1,25 @@
+[project]
+name = "markdown-to-word-skill"
+version = "0.0.0"
+description = "Convert Markdown files into professional Microsoft Word .docx documents."
+requires-python = ">=3.10"
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+# pycodestyle, pyflakes, bugbear, pyupgrade, simplify, comprehensions, misc, ruff-specific
+select = ["E", "F", "W", "B", "UP", "SIM", "C4", "PIE", "RUF"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.coverage.run]
+source = ["scripts"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true

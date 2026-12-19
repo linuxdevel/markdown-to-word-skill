@@ -1,0 +1,117 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint and dependency audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: python -m pip install -r requirements-dev.txt
+      - name: Ruff
+        run: ruff check --output-format=github scripts tests
+      - name: Audit pinned runtime dependencies for known vulnerabilities
+        run: pip-audit --strict -r requirements.txt
+
+  test:
+    name: Tests (Python ${{ matrix.python }}, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+        include:
+          - os: windows-latest
+            python: "3.13"
+          - os: macos-latest
+            python: "3.13"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: python -m pip install -r requirements-dev.txt
+      - name: Pytest with coverage
+        run: python -m pytest --cov --cov-report=term --cov-fail-under=85
+
+  render:
+    name: Output renders in LibreOffice
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - name: Install LibreOffice
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libreoffice-writer-nogui
+      - run: python -m pip install -r requirements-dev.txt
+      - name: End-to-end CLI tests, including a real LibreOffice render
+        env:
+          REQUIRE_LIBREOFFICE: "1"
+        run: python -m pytest tests/test_cli.py -v
+      - name: Render a sample document for visual review
+        run: |
+          mkdir -p sample
+          cat > sample/sample.md <<'EOF'
+          # Introduction
+
+          This sample exercises the converter: front page, table of contents,
+          footer, lists, tables, quotes and links. See [the details](#details).
+
+          1. First step
+             1. Sub-step
+          2. Second step
+
+          | Feature | Status |
+          |-|:-:|
+          | Front page | yes |
+          | Footer `Page X of Y` | yes |
+
+          > A quote that spans
+          > two source lines.
+
+          ## Details
+
+          More text.
+          EOF
+          python scripts/md_to_docx.py sample/sample.md -o sample/sample.docx --title "CI sample" \
+            --author CI --version "${GITHUB_SHA::7}" --classification Internal --toc --paginate libreoffice --pdf
+      - name: Upload the sample for review
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rendered-sample
+          path: sample/sample.*
+          retention-days: 14
