@@ -18,11 +18,15 @@ import argparse
 import json
 import os
 import re
+import hashlib
 import shutil
 import subprocess
+import sys
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import List, Optional
+from collections.abc import Iterable
+from urllib.parse import unquote
 
 from docx import Document
 from docx.enum.style import WD_STYLE_TYPE
@@ -32,19 +36,51 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Inches, Pt, RGBColor
 
+# (name, pattern). A pattern with a 'value' group is skipped when the value is an
+# obvious reference (environment variable, template placeholder) rather than a secret.
 SECRET_PATTERNS = [
-    re.compile(r"-----BEGIN (RSA |EC |OPENSSH |DSA |)?PRIVATE KEY-----", re.I),
-    re.compile(r"(?i)(api[_-]?key|access[_-]?token|secret|password)\s*[:=]\s*['\"]?[^\s'\"]{8,}"),
-    re.compile(r"(?i)bearer\s+[a-z0-9._\-]{16,}"),
+    ('private-key', re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY")),
+    ('credential-assignment', re.compile(
+        r"(?i)(api[_-]?key|access[_-]?token|secret|password)[\"']?\s*[:=]\s*['\"]?(?P<value>[^\s'\"]{8,})")),
+    ('bearer-token', re.compile(r"(?i)\bbearer\s+[a-z0-9._\-]{16,}")),
+    ('url-credentials', re.compile(r"(?i)\b[a-z][a-z0-9+.\-]*://[^/\s:@]+:(?P<value>[^@\s/]+)@")),
+    ('github-token', re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})")),
+    ('aws-access-key', re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+    ('slack-token', re.compile(r"\bxox[abposr]-[A-Za-z0-9-]{10,}")),
+    ('google-api-key', re.compile(r"\bAIza[0-9A-Za-z_\-]{35}\b")),
 ]
+SECRET_PATTERN_NAMES = [name for name, _ in SECRET_PATTERNS]
+
+_REFERENCE_RE = re.compile(
+    r"^(?:os\.environ|os\.getenv|getenv\(|process\.env|System\.getenv|ENV\[|"
+    r"\$\{|\$\(|\$[A-Za-z_]|%\(|\{\{|<[^>]*>)"
+)
 
 
-def contains_possible_secret(text: str) -> List[str]:
+def find_possible_secrets(text: str, allowed: Iterable[str] = ()) -> list[tuple[int, str]]:
+    """Return (line number, pattern name) for every line that looks like it holds a secret."""
+    allowed = set(allowed)
     hits = []
-    for pattern in SECRET_PATTERNS:
-        if pattern.search(text):
-            hits.append(pattern.pattern)
+    for lineno, line in enumerate(text.splitlines(), 1):
+        for name, pattern in SECRET_PATTERNS:
+            if name in allowed:
+                continue
+            for match in pattern.finditer(line):
+                value = match.groupdict().get('value')
+                if value and _REFERENCE_RE.match(value):
+                    continue
+                hits.append((lineno, name))
+                break
     return hits
+
+
+def contains_possible_secret(text: str) -> list[str]:
+    """Names of the secret patterns found in text (kept for backwards compatibility)."""
+    return sorted({name for _, name in find_possible_secrets(text)})
+
+
+def warn(message: str):
+    print(f'warning: {message}', file=sys.stderr)
 
 
 def set_cell_shading(cell, fill: str):
@@ -68,11 +104,56 @@ def set_table_borders(table):
     tbl_pr.append(borders)
 
 
+def heading_slug(text: str) -> str:
+    """GitHub-style anchor for a heading: lowercase, punctuation dropped, spaces to '-'."""
+    return re.sub(r"[^\w\- ]", '', text.strip().lower()).replace(' ', '-')
+
+
+def bookmark_name(slug: str) -> str:
+    """Word bookmark name for a heading anchor (hidden, letters/digits/'_', max 40 chars)."""
+    name = '_md_' + re.sub(r'[^A-Za-z0-9_]', '_', slug)
+    if len(name) > 40:
+        name = name[:31] + '_' + hashlib.sha1(slug.encode('utf-8')).hexdigest()[:8]
+    return name
+
+
+def _doc_state(part) -> dict:
+    state = getattr(part, '_md_to_docx_state', None)
+    if state is None:
+        state = {'slugs': {}, 'next_bookmark_id': 1}
+        part._md_to_docx_state = state
+    return state
+
+
+def add_heading_bookmark(paragraph):
+    """Bookmark a heading so '[text](#heading-slug)' links resolve inside Word."""
+    state = _doc_state(paragraph.part)
+    slug = heading_slug(paragraph.text)
+    count = state['slugs'].get(slug, 0)
+    state['slugs'][slug] = count + 1
+    if count:
+        slug = f'{slug}-{count}'
+    bookmark_id = str(state['next_bookmark_id'])
+    state['next_bookmark_id'] += 1
+    start = OxmlElement('w:bookmarkStart')
+    start.set(qn('w:id'), bookmark_id)
+    start.set(qn('w:name'), bookmark_name(slug))
+    end = OxmlElement('w:bookmarkEnd')
+    end.set(qn('w:id'), bookmark_id)
+    p = paragraph._p
+    p.insert(1 if p.pPr is not None else 0, start)
+    p.append(end)
+
+
 def add_hyperlink(paragraph, text, url):
-    part = paragraph.part
-    r_id = part.relate_to(url, 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink', is_external=True)
     hyperlink = OxmlElement('w:hyperlink')
-    hyperlink.set(qn('r:id'), r_id)
+    if url.startswith('#'):
+        # In-document link: point at the heading bookmark instead of an external URL.
+        hyperlink.set(qn('w:anchor'), bookmark_name(unquote(url[1:]).lower()))
+    else:
+        r_id = paragraph.part.relate_to(
+            url, 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink', is_external=True)
+        hyperlink.set(qn('r:id'), r_id)
     new_run = OxmlElement('w:r')
     r_pr = OxmlElement('w:rPr')
     color = OxmlElement('w:color')
@@ -97,14 +178,62 @@ def _unescape(s: str) -> str:
     return _UNESCAPE_RE.sub(r"\1", s)
 
 
-# Ordered inline handling: inline code, bold, then links.
+# Ordered inline handling: inline code, bold, images, then links.
 # Italic single-'*' is intentionally NOT parsed to avoid mangling globs (*.md);
 # underscores are left untouched so VLAN names like HS_Prod_HSMGW survive intact.
+# Image/link matches stop at '(' - the destination is parsed by parse_link_destination.
 _INLINE_RE = re.compile(
     r"(?P<code>`[^`]+`)"
     r"|(?P<bold>\*\*.+?\*\*)"
-    r"|(?P<link>\[[^\]]+\]\([^)]+\))"
+    r"|(?P<image>!\[(?P<alt>[^\]]*)\]\()"
+    r"|(?P<link>\[(?P<label>[^\]]+)\]\()"
 )
+_SCHEME_RE = re.compile(r'^(?:[a-z][a-z0-9+.\-]*:|//)', re.I)
+
+
+def parse_link_destination(text: str, start: int) -> tuple[str, int] | None:
+    """Parse '<dest> "title")' starting just after '('.
+
+    Allows balanced parentheses in the destination and an optional quoted or
+    parenthesised title. Returns (destination, index after ')') or None.
+    """
+    n, i = len(text), start
+    while i < n and text[i] in ' \t':
+        i += 1
+    if i < n and text[i] == '<':
+        close = text.find('>', i + 1)
+        if close == -1:
+            return None
+        dest, i = text[i + 1:close], close + 1
+    else:
+        depth, j = 0, i
+        while j < n:
+            c = text[j]
+            if c == '\\' and j + 1 < n:
+                j += 2
+                continue
+            if c == '(':
+                depth += 1
+            elif c == ')':
+                if depth == 0:
+                    break
+                depth -= 1
+            elif c in ' \t':
+                break
+            j += 1
+        dest, i = text[i:j], j
+    while i < n and text[i] in ' \t':
+        i += 1
+    if i < n and text[i] in '"\'(':
+        close = text.find(')' if text[i] == '(' else text[i], i + 1)
+        if close == -1:
+            return None
+        i = close + 1
+        while i < n and text[i] in ' \t':
+            i += 1
+    if i < n and text[i] == ')':
+        return _unescape(dest), i + 1
+    return None
 
 
 def _emit_run(paragraph, text: str, bold: bool):
@@ -114,24 +243,77 @@ def _emit_run(paragraph, text: str, bold: bool):
     return run
 
 
-def add_inline_markdown(paragraph, text: str, bold: bool = False):
-    # Handles inline code, **bold**, and [text](url) links; unescapes the rest.
-    pos = 0
-    for match in _INLINE_RE.finditer(text):
+def _image_placeholder(paragraph, alt: str, target: str, reason: str, source: Path | None):
+    where = f'{source}: ' if source else ''
+    warn(f'{where}image not embedded ({reason}): {target}')
+    run = paragraph.add_run(f'[Image not embedded: {alt or target} ({reason})]')
+    run.italic = True
+
+
+def add_image(paragraph, alt: str, target: str, source: Path | None):
+    """Embed a local image, scaled to fit the page; anything else gets a visible placeholder.
+
+    Only files inside the Markdown file's folder are embedded, so a document cannot pull
+    arbitrary local files (e.g. ../../.ssh/id_rsa) into a .docx that will be shared.
+    """
+    if not target or _SCHEME_RE.match(target):
+        _image_placeholder(paragraph, alt, target, 'remote images are not downloaded', source)
+        return
+    base = (source.parent if source else Path.cwd()).resolve()
+    path = (base / unquote(target)).resolve()
+    if not path.is_relative_to(base):
+        _image_placeholder(paragraph, alt, target, "outside the Markdown file's folder", source)
+        return
+    if not path.is_file():
+        _image_placeholder(paragraph, alt, target, 'file not found', source)
+        return
+    try:
+        image = Image.from_file(str(path))
+    except Exception:
+        _image_placeholder(paragraph, alt, target, 'unsupported image format', source)
+        return
+    section = paragraph.part.document.sections[-1]
+    max_width = section.page_width - section.left_margin - section.right_margin
+    max_height = section.page_height - section.top_margin - section.bottom_margin - Pt(24)
+    scale = min(max_width / image.width, max_height / image.height, 1)
+    run = paragraph.add_run()
+    run.add_picture(str(path), width=int(image.width * scale), height=int(image.height * scale))
+    for doc_pr in run._r.xpath('.//wp:docPr'):
+        doc_pr.set('descr', alt)
+
+
+def add_inline_markdown(paragraph, text: str, bold: bool = False, source: Path | None = None):
+    # Handles inline code, **bold**, images and [text](url) links; unescapes the rest.
+    pos = search = 0
+    while True:
+        match = _INLINE_RE.search(text, search)
+        if match is None:
+            break
+        end = match.end()
+        if match.group('image') is not None or match.group('link') is not None:
+            parsed = parse_link_destination(text, match.end())
+            if parsed is None:  # '[x](' without a valid destination is just text
+                search = match.start() + 1
+                continue
+            dest, end = parsed
         if match.start() > pos:
             _emit_run(paragraph, text[pos:match.start()], bold)
         if match.group('code') is not None:
             run = paragraph.add_run(match.group('code')[1:-1])
             run.font.name = 'Consolas'
-            run.font.size = Pt(9)
+            if not paragraph.style.name.startswith(('Heading', 'Title')):
+                run.font.size = Pt(9)  # headings keep their own size for inline code
             if bold:
                 run.bold = True
         elif match.group('bold') is not None:
-            add_inline_markdown(paragraph, match.group('bold')[2:-2], bold=True)
-        elif match.group('link') is not None:
-            link = re.match(r"\[([^\]]+)\]\(([^)]+)\)", match.group('link'))
-            add_hyperlink(paragraph, link.group(1), link.group(2))
-        pos = match.end()
+            add_inline_markdown(paragraph, match.group('bold')[2:-2], bold=True, source=source)
+        elif match.group('image') is not None:
+            add_image(paragraph, _unescape(match.group('alt')), dest, source)
+        elif dest:
+            add_hyperlink(paragraph, _unescape(match.group('label')), dest)
+        else:
+            _emit_run(paragraph, match.group('label'), bold)
+        pos = search = end
     if pos < len(text):
         _emit_run(paragraph, text[pos:], bold)
 
@@ -185,17 +367,58 @@ def add_toc(paragraph):
     run._r.extend([fld_begin, instr, fld_sep, fld_text, fld_end])
 
 
-def parse_table(lines: List[str], start: int):
-    rows = []
-    i = start
-    while i < len(lines) and '|' in lines[i].strip():
-        raw = lines[i].strip().strip('|')
-        cells = [c.strip() for c in raw.split('|')]
-        rows.append(cells)
+def split_table_row(line: str, code_spans: bool = True) -> list[str]:
+    """Split a GFM table row on unescaped pipes that are outside inline code."""
+    s = line.strip()
+    if s.startswith('|'):
+        s = s[1:]
+    if s.endswith('|') and not s.endswith('\\|'):
+        s = s[:-1]
+    cells, buf, code_len, i = [], [], 0, 0
+    while i < len(s):
+        c = s[i]
+        if c == '\\' and s[i + 1:i + 2] == '|':
+            buf.append('|')  # GFM: '\|' is a literal pipe, even inside code
+            i += 2
+            continue
+        if c == '`' and code_spans:
+            j = i
+            while j < len(s) and s[j] == '`':
+                j += 1
+            if code_len == 0:
+                code_len = j - i
+            elif code_len == j - i:
+                code_len = 0
+            buf.append(s[i:j])
+            i = j
+            continue
+        if c == '|' and code_len == 0:
+            cells.append(''.join(buf).strip())
+            buf = []
+        else:
+            buf.append(c)
         i += 1
-    if len(rows) >= 2 and all(re.fullmatch(r':?-{3,}:?', c.replace(' ', '')) for c in rows[1]):
-        return [rows[0]] + rows[2:], i
-    return None, start
+    if code_len:  # unclosed backticks are literal text, so their pipes still split
+        return split_table_row(line, code_spans=False)
+    cells.append(''.join(buf).strip())
+    return cells
+
+
+def parse_table(lines: list[str], start: int):
+    if start + 1 >= len(lines) or '|' not in lines[start] or '|' not in lines[start + 1]:
+        return None, start
+    header = split_table_row(lines[start])
+    delimiter = split_table_row(lines[start + 1])
+    if len(delimiter) != len(header) or not all(
+            re.fullmatch(r':?-+:?', c.replace(' ', '')) for c in delimiter):
+        return None, start
+    rows = [header]
+    i = start + 2
+    while i < len(lines) and lines[i].strip() and '|' in lines[i]:
+        cells = split_table_row(lines[i])
+        rows.append((cells + [''] * len(header))[:len(header)])
+        i += 1
+    return rows, i
 
 
 def add_mermaid(doc: Document, source: str, location: str, cli: str):
@@ -263,26 +486,93 @@ def add_mermaid(doc: Document, source: str, location: str, cli: str):
             raise SystemExit(f'{location}: Mermaid renderer did not produce a usable PNG image.') from None
 
 
-def add_markdown_file(doc: Document, path: Path, mermaid_cli: str = 'mmdc'):
-    text = path.read_text(encoding='utf-8')
-    secret_hits = contains_possible_secret(text)
+_LIST_ITEM_RE = re.compile(r'^\s*(?:(?P<bullet>[-*+])|(?P<number>\d+)[.)])\s+(?P<text>.*)$')
+_FENCE_RE = re.compile(r'^(`{3,}|~{3,})(.*)$')
+_HEADING_RE = re.compile(r'^(#{1,6})(?:\s+(.*?))?\s*$')
+_RULES = ('---', '***', '___')
+
+
+def _indent(line: str) -> int:
+    expanded = line.expandtabs(4)
+    return len(expanded) - len(expanded.lstrip())
+
+
+def starts_block(lines: list[str], j: int) -> bool:
+    """True if lines[j] is blank or opens a block, i.e. cannot continue a paragraph."""
+    s = lines[j].strip()
+    return (not s or bool(_FENCE_RE.match(s)) or bool(_HEADING_RE.match(s)) or s in _RULES
+            or s.startswith('>') or bool(_LIST_ITEM_RE.match(s)) or parse_table(lines, j)[0] is not None)
+
+
+def join_lines(parts: list[str]) -> str:
+    """Join the source lines of one paragraph: soft breaks become spaces,
+    hard breaks (two trailing spaces or a trailing backslash) become line breaks."""
+    out = []
+    for k, raw in enumerate(parts):
+        text = raw.strip()
+        if k == len(parts) - 1:
+            out.append(text)
+        elif raw.endswith('  '):
+            out.append(text + '\n')
+        elif text.endswith('\\') and not text.endswith('\\\\'):
+            out.append(text[:-1] + '\n')
+        else:
+            out.append(text + ' ')
+    return ''.join(out)
+
+
+def collect_paragraph(lines: list[str], i: int) -> tuple[list[str], int]:
+    """Lines i.. that belong to one paragraph (lines[i] is always included)."""
+    j = i + 1
+    while j < len(lines) and not starts_block(lines, j):
+        j += 1
+    return lines[i:j], j
+
+
+def new_list_numbering(doc: Document, style_name: str, start: int) -> int:
+    """A fresh numbering instance for one list, so each list restarts at its own start value."""
+    numbering = doc.part.numbering_part.element
+    style_num_id = doc.styles[style_name].element.pPr.numPr.numId.val
+    abstract_id = numbering.num_having_numId(style_num_id).abstractNumId.val
+    num = numbering.add_num(abstract_id)
+    num.add_lvlOverride(ilvl=0).add_startOverride(start)
+    return num.numId
+
+
+def set_numbering(paragraph, num_id: int):
+    num_pr = paragraph._p.get_or_add_pPr().get_or_add_numPr()
+    num_pr.get_or_add_ilvl().val = 0
+    num_pr.get_or_add_numId().val = num_id
+
+
+def add_markdown_file(doc: Document, path: Path, mermaid_cli: str = 'mmdc',
+                      allow_secrets: Iterable[str] = ()):
+    # utf-8-sig drops a byte-order mark so the first line still parses as Markdown.
+    text = path.read_text(encoding='utf-8-sig')
+    secret_hits = find_possible_secrets(text, allow_secrets)
     if secret_hits:
-        raise SystemExit(f"Possible secret detected in {path}. Review manually before conversion.")
+        listing = '\n'.join(f'  {path}:{line}: {name}' for line, name in secret_hits)
+        raise SystemExit(
+            f'Possible secret(s) detected; review before converting:\n{listing}\n'
+            'If these are false positives, re-run with --allow-secret NAME for each pattern name.')
 
     lines = text.splitlines()
     in_code = False
     fence = ''
     language = ''
     opening_line = 0
-    code_buffer: List[str] = []
-    list_indents: List[int] = []  # indent of each open list level, outermost first
+    code_buffer: list[str] = []
+    list_indents: list[int] = []  # indent of each open list level, outermost first
+    list_nums: dict[int, int] = {}  # level -> numbering instance of the open numbered list
     i = 0
 
     while i < len(lines):
         line = lines[i]
         stripped = line.strip()
-        if not in_code and stripped and not re.match(r'^([-*+]|\d+[.)])\s+', stripped):
-            list_indents = []  # any other block ends the list; blank lines do not
+        if (not in_code and stripped and list_indents and not _LIST_ITEM_RE.match(stripped)
+                and _indent(line) <= list_indents[0]):
+            list_indents = []  # an unindented block ends the list; blank lines do not
+            list_nums = {}
 
         if in_code:
             if re.fullmatch(re.escape(fence[0]) + '{' + str(len(fence)) + ',}', stripped):
@@ -297,7 +587,7 @@ def add_markdown_file(doc: Document, path: Path, mermaid_cli: str = 'mmdc'):
             i += 1
             continue
 
-        opening = re.match(r'^(`{3,}|~{3,})(.*)$', stripped)
+        opening = _FENCE_RE.match(stripped)
         if opening:
             fence = opening.group(1)
             info = opening.group(2).strip().split()
@@ -314,14 +604,14 @@ def add_markdown_file(doc: Document, path: Path, mermaid_cli: str = 'mmdc'):
 
         maybe_table, next_i = parse_table(lines, i)
         if maybe_table:
-            table = doc.add_table(rows=len(maybe_table), cols=max(len(r) for r in maybe_table))
+            table = doc.add_table(rows=len(maybe_table), cols=len(maybe_table[0]))
             table.style = 'Table Grid'
             set_table_borders(table)
             for r_idx, row in enumerate(maybe_table):
                 for c_idx, cell_text in enumerate(row):
                     cell = table.cell(r_idx, c_idx)
                     para = cell.paragraphs[0]
-                    add_inline_markdown(para, cell_text)
+                    add_inline_markdown(para, cell_text, source=path)
                     if r_idx == 0:
                         set_cell_shading(cell, 'EAF2F8')
                         for run in para.runs:
@@ -330,40 +620,66 @@ def add_markdown_file(doc: Document, path: Path, mermaid_cli: str = 'mmdc'):
             i = next_i
             continue
 
-        heading = re.match(r'^(#{1,6})\s+(.*)$', stripped)
+        heading = _HEADING_RE.match(stripped)
         if heading:
             level = min(len(heading.group(1)), 4)
-            heading_text = _unescape(heading.group(2).strip()).replace('**', '')
-            doc.add_heading(heading_text, level=level)
+            # Drop an optional closing '#' sequence ('## Title ##'), but keep 'C#'.
+            heading_text = re.sub(r'(?:^|\s+)#+$', '', heading.group(2) or '')
+            p = doc.add_heading('', level=level)
+            add_inline_markdown(p, heading_text, source=path)
+            add_heading_bookmark(p)
             i += 1
             continue
 
-        if stripped in ('---', '***', '___'):
+        if stripped in _RULES:
             p = doc.add_paragraph()
             p.alignment = WD_ALIGN_PARAGRAPH.CENTER
             p.add_run('-----')
             i += 1
             continue
 
-        bullet = re.match(r'^[-*+]\s+(.*)$', stripped)
-        numbered = None if bullet else re.match(r'^\d+[.)]\s+(.*)$', stripped)
-        if bullet or numbered:
+        item = _LIST_ITEM_RE.match(line)
+        if item:
             level = list_level(list_indents, line)
-            base = 'List Bullet' if bullet else 'List Number'
-            p = doc.add_paragraph(style=base if level == 0 else f'{base} {level + 1}')
-            add_inline_markdown(p, (bullet or numbered).group(1))
-            i += 1
+            for deeper in [k for k in list_nums if k > level]:
+                del list_nums[deeper]
+            base = 'List Bullet' if item.group('bullet') else 'List Number'
+            style = base if level == 0 else f'{base} {level + 1}'
+            p = doc.add_paragraph(style=style)
+            if item.group('number') is not None:
+                if level not in list_nums:
+                    list_nums[level] = new_list_numbering(doc, style, int(item.group('number')))
+                set_numbering(p, list_nums[level])
+            else:
+                list_nums.pop(level, None)
+            # Lines that follow without a blank line (indented or lazy) belong to the item.
+            parts, i = collect_paragraph(lines, i)
+            add_inline_markdown(p, join_lines([item.group('text'), *parts[1:]]), source=path)
             continue
 
         if stripped.startswith('>'):
-            p = doc.add_paragraph(style='Quote')
-            add_inline_markdown(p, stripped.lstrip('>').strip())
-            i += 1
+            groups: list[list[str]] = [[]]
+            while i < len(lines) and lines[i].strip().startswith('>'):
+                content = re.sub(r'^\s*(?:>\s?)+', '', lines[i])
+                if content.strip():
+                    groups[-1].append(content)
+                elif groups[-1]:
+                    groups.append([])  # a bare '>' separates paragraphs inside the quote
+                i += 1
+            for group in groups:
+                if group:
+                    p = doc.add_paragraph(style='Quote')
+                    add_inline_markdown(p, join_lines(group), source=path)
             continue
 
-        p = doc.add_paragraph()
-        add_inline_markdown(p, stripped)
-        i += 1
+        parts, i = collect_paragraph(lines, i)
+        if list_indents:
+            # Indented paragraph after a blank line inside a list: continuation of the item.
+            depth = min(sum(1 for d in list_indents if d < _indent(line)), MAX_LIST_LEVEL + 1)
+            p = doc.add_paragraph(style='List Continue' if depth <= 1 else f'List Continue {depth}')
+        else:
+            p = doc.add_paragraph()
+        add_inline_markdown(p, join_lines(parts), source=path)
 
     if in_code:
         if language == 'mermaid':
@@ -375,13 +691,13 @@ def add_markdown_file(doc: Document, path: Path, mermaid_cli: str = 'mmdc'):
 MAX_LIST_LEVEL = 2  # Word's built-in 'List Bullet 3' / 'List Number 3'
 
 
-def list_level(list_indents: List[int], line: str) -> int:
+def list_level(list_indents: list[int], line: str) -> int:
     """Nesting level of a list item from its indent, relative to the open list levels.
 
     A deeper indent than the current level opens a new level, so both 2-space bullets
     and 3-space items under "1. " nest by one. Updates list_indents in place.
     """
-    indent = len(line.expandtabs(4)) - len(line.expandtabs(4).lstrip())
+    indent = _indent(line)
     while list_indents and list_indents[-1] > indent:
         list_indents.pop()
     if not list_indents or list_indents[-1] < indent:
@@ -389,9 +705,25 @@ def list_level(list_indents: List[int], line: str) -> int:
     return min(len(list_indents) - 1, MAX_LIST_LEVEL)
 
 
+def set_core_properties(doc: Document, args):
+    """Word document properties (File > Info) from the arguments, not the template's defaults."""
+    props = doc.core_properties
+    props.title = args.title or ''
+    props.author = args.author or ''
+    props.last_modified_by = args.author or ''
+    props.version = args.version or ''
+    props.category = args.classification or ''
+    props.comments = ''
+    props.revision = 1
+    now = datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0)
+    props.created = now
+    props.modified = now
+
+
 def build_doc(args):
     doc = Document()
     configure_styles(doc)
+    set_core_properties(doc, args)
 
     section = doc.sections[0]
     section.top_margin = Inches(0.7)
@@ -399,19 +731,19 @@ def build_doc(args):
     section.left_margin = Inches(0.8)
     section.right_margin = Inches(0.8)
 
+    entries = []
+    if args.author:
+        entries.append(f'Author: {args.author}')
+    if args.version:
+        entries.append(f'Version: {args.version}')
+    if args.classification:
+        entries.append(f'Classification: {args.classification}')
     if args.title:
         p = doc.add_paragraph(style='Title')
         p.add_run(args.title)
-        if args.author or args.version or args.classification:
-            meta = doc.add_paragraph()
-            entries = []
-            if args.author:
-                entries.append(f'Author: {args.author}')
-            if args.version:
-                entries.append(f'Version: {args.version}')
-            if args.classification:
-                entries.append(f'Classification: {args.classification}')
-            meta.add_run(' | '.join(entries))
+    if entries:
+        doc.add_paragraph().add_run(' | '.join(entries))
+    if args.title or entries:
         doc.add_paragraph()
 
     if args.toc:
@@ -419,13 +751,15 @@ def build_doc(args):
         add_toc(doc.add_paragraph())
         doc.add_page_break()
 
+    allow_secrets = getattr(args, 'allow_secret', None) or ()
     for idx, input_file in enumerate(args.inputs):
         path = Path(input_file)
         if not path.exists():
             raise SystemExit(f'Input file not found: {path}')
         if len(args.inputs) > 1:
-            doc.add_heading(path.stem.replace('_', ' ').replace('-', ' ').title(), level=1)
-        add_markdown_file(doc, path, getattr(args, 'mermaid_cli', 'mmdc'))
+            add_heading_bookmark(
+                doc.add_heading(path.stem.replace('_', ' ').replace('-', ' ').title(), level=1))
+        add_markdown_file(doc, path, getattr(args, 'mermaid_cli', 'mmdc'), allow_secrets)
         if idx < len(args.inputs) - 1:
             doc.add_page_break()
 
@@ -445,6 +779,9 @@ def main():
     parser.add_argument('--classification', help='Document classification')
     parser.add_argument('--toc', action='store_true', help='Add a Word table of contents field')
     parser.add_argument('--mermaid-cli', default='mmdc', help='Installed Mermaid CLI executable (default: mmdc)')
+    parser.add_argument('--allow-secret', action='append', choices=SECRET_PATTERN_NAMES, metavar='NAME',
+                        help='Skip one secret-detection pattern after reviewing its matches '
+                             f'(repeatable; one of: {", ".join(SECRET_PATTERN_NAMES)})')
     args = parser.parse_args()
     out = build_doc(args)
     if out.exists() and out.stat().st_size > 0:

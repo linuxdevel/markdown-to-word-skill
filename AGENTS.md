@@ -47,6 +47,13 @@ With metadata:
 python scripts/md_to_docx.py input.md --output output.docx --title "Document Title" --author "Author Name" --version "1.0" --classification "Internal"
 ```
 
+## Development
+
+Before committing changes to `scripts/` or `tests/`, run `ruff check scripts tests` and
+`pytest --cov --cov-fail-under=85` (tools in `requirements-dev.txt`). CI runs the same
+checks on Python 3.10-3.14, Windows and macOS, and renders a sample in LibreOffice.
+Add a test for every conversion behaviour you change.
+
 ## Safety rules
 
 - Never include API keys, passwords, tokens, private keys, or credentials in output documents.
@@ -54,6 +61,8 @@ python scripts/md_to_docx.py input.md --output output.docx --title "Document Tit
 - Do not upload content to external services unless the user explicitly approves and the tool is approved for that data.
 - Do not change technical meaning for visual polish.
 - Do not invent missing facts, and do not silently remove sections.
+- If the converter reports possible secrets, show the user the `file:line: pattern` list. Use `--allow-secret NAME` only after the user confirms they are false positives.
+- Report every `[Image not embedded: ...]` warning to the user.
 - If the conversion loses fidelity, state exactly what could not be represented.
 
 ## Completion checklist

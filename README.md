@@ -27,6 +27,23 @@ python scripts/md_to_docx.py intro.md design.md appendix.md --output design.docx
 python scripts/md_to_docx.py input.md --output output.docx --title "My Document" --author "Me" --version "1.0" --classification "Internal"
 ```
 
+## Images
+
+Local images (`![alt](docs/diagram.png)`, PNG/JPEG/GIF/BMP/TIFF) are embedded and scaled
+to fit the page, with the alt text kept as the picture description. Only files inside the
+Markdown file's folder are embedded. Remote URLs, missing files, paths outside that folder
+and unsupported formats are not embedded: the document gets a visible
+`[Image not embedded: ...]` placeholder and the converter prints a warning.
+
+## Secret detection
+
+Before converting, each input is scanned for likely credentials (private keys, credential
+assignments, bearer tokens, passwords in URLs, GitHub/AWS/Slack/Google keys). If anything
+matches, nothing is written and the converter lists `file:line: pattern-name` for each hit
+(never the value itself). References such as `os.environ[...]`, `${VAR}` and `<placeholder>`
+are ignored. After reviewing a false positive, skip that pattern with
+`--allow-secret NAME` (repeatable).
+
 ## Dependencies
 
 Python packages:
@@ -90,12 +107,26 @@ does not itself isolate external resources referenced by diagrams from the netwo
 - If setup is declined or blocked, pause instead of silently dropping diagrams
   or emitting their source code in Word.
 
-Tests require `pytest==8.4.2` in the Python environment (ask before installation).
+## Development and CI
+
+Development tools are pinned in `requirements-dev.txt` (ask before installation).
 From this directory:
 
 ```bash
-.venv/bin/pytest -q -p no:cacheprovider tests/test_mermaid.py
+.venv/bin/pip install -r requirements-dev.txt
+.venv/bin/ruff check scripts tests
+.venv/bin/pytest --cov --cov-fail-under=85
 ```
+
+GitHub Actions (`.github/workflows/ci.yml`) runs on every push and pull request:
+
+- **Lint and dependency audit** - `ruff` and `pip-audit` on the pinned runtime dependencies.
+- **Tests** - the full suite with branch coverage (minimum 85%) on Python 3.10-3.14
+  (Linux), plus Windows and macOS.
+- **Output renders in LibreOffice** - converts a sample covering every feature and
+  requires LibreOffice to open and render it, which catches invalid Word XML.
+  Locally this test runs when LibreOffice is installed (`REQUIRE_LIBREOFFICE=1` makes
+  it mandatory).
 
 Default tests use synthetic PNG output at the external-renderer boundary and
 inspect real DOCX embedding. Set `MERMAID_SMOKE_CLI` to an installed executable

@@ -8,7 +8,7 @@ from docx import Document
 
 SCRIPT = Path(__file__).parents[1] / 'scripts' / 'md_to_docx.py'
 sys.path.insert(0, str(SCRIPT.parent))
-import md_to_docx as converter
+import md_to_docx as converter  # noqa: E402
 
 
 def convert(tmp_path, text):
