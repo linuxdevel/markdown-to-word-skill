@@ -82,3 +82,36 @@ jobs:
         env:
           REQUIRE_LIBREOFFICE: "1"
         run: python -m pytest tests/test_cli.py -v
+      - name: Render a sample document for visual review
+        run: |
+          mkdir -p sample
+          cat > sample/sample.md <<'EOF'
+          # Introduction
+
+          This sample exercises the converter: front page, table of contents,
+          footer, lists, tables, quotes and links. See [the details](#details).
+
+          1. First step
+             1. Sub-step
+          2. Second step
+
+          | Feature | Status |
+          |-|:-:|
+          | Front page | yes |
+          | Footer `Page X of Y` | yes |
+
+          > A quote that spans
+          > two source lines.
+
+          ## Details
+
+          More text.
+          EOF
+          python scripts/md_to_docx.py sample/sample.md -o sample/sample.docx --title "CI sample" \
+            --author CI --version "${GITHUB_SHA::7}" --classification Internal --toc --paginate libreoffice --pdf
+      - name: Upload the sample for review
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rendered-sample
+          path: sample/sample.*
+          retention-days: 14

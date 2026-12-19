@@ -76,7 +76,8 @@ def test_cli_converts_a_full_document(tmp_path, sample):
     assert 'Created' in result.stdout
     doc = Document(tmp_path / 'out' / 'sample.docx')
     texts = [p.text for p in doc.paragraphs]
-    assert 'Author: Tester | Version: 1.0 | Classification: Internal' in texts
+    assert texts[:4] == ['Sample', 'Author: Tester', 'Version: 1.0', 'Classification: Internal']
+    assert len(doc.sections) == 2  # front page + body
     assert 'Sample code heading' in texts
     assert 'Wrapped paragraph that continues here. See part two and wiki.' in texts
     assert 'bullet continued bullet' in texts
@@ -143,3 +144,53 @@ def test_output_opens_and_renders_in_libreoffice(tmp_path, sample):
     for expected in ('Sample code heading', 'Wrapped paragraph that continues here.',
                      'Part Two', 'quote line one quote line two'):
         assert expected in text
+
+
+@pytest.mark.skipif(not (libreoffice() or os.environ.get('REQUIRE_LIBREOFFICE')),
+                    reason='LibreOffice not installed (CI sets REQUIRE_LIBREOFFICE=1)')
+def test_toc_page_numbers_and_footer_match_the_rendered_pages(tmp_path):
+    """Real layout: front page, TOC on page 1, then one page per input file (page breaks)."""
+    from pypdf import PdfReader
+
+    soffice = libreoffice()
+    assert soffice, 'REQUIRE_LIBREOFFICE is set but soffice was not found'
+    for name, heading in (('alpha', 'Alpha'), ('beta', 'Beta'), ('gamma', 'Gamma')):
+        (tmp_path / f'{name}.md').write_text(f'# {heading} heading\n\nText.\n', encoding='utf-8')
+    result = run('alpha.md', 'beta.md', 'gamma.md', '-o', 'book.docx', '--title', 'Handbook', '--toc',
+                 '--language', 'nb', '--paginate', 'libreoffice', cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+
+    doc = Document(tmp_path / 'book.docx')
+    toc = {p.text.split('\t')[0]: p.text.split('\t')[-1] for p in doc.paragraphs if p.style.name.startswith('toc ')}
+    assert toc == {'Alpha': '2', 'Alpha heading': '2', 'Beta': '3', 'Beta heading': '3',
+                   'Gamma': '4', 'Gamma heading': '4'}
+
+    profile = (tmp_path / 'lo-profile').as_uri()
+    subprocess.run([soffice, f'-env:UserInstallation={profile}', '--headless', '--convert-to', 'pdf',
+                    '--outdir', str(tmp_path / 'pdf'), str(tmp_path / 'book.docx')],
+                   capture_output=True, timeout=180, check=True)
+    pages = [page.extract_text() for page in PdfReader(str(tmp_path / 'pdf' / 'book.pdf')).pages]
+    assert len(pages) == 5
+    assert 'Handbook' in pages[0] and 'Side' not in pages[0]  # front page has no footer
+    assert 'Innholdsfortegnelse' in pages[1]
+    for number, page in enumerate(pages[1:], start=1):
+        assert f'Side {number} av 4' in page
+        assert 'Handbook' in page  # document name in the footer
+
+
+@pytest.mark.skipif(not (libreoffice() or os.environ.get('REQUIRE_LIBREOFFICE')),
+                    reason='LibreOffice not installed (CI sets REQUIRE_LIBREOFFICE=1)')
+def test_pdf_export_has_pages_outline_and_links(tmp_path, sample):
+    from pypdf import PdfReader
+
+    assert libreoffice(), 'REQUIRE_LIBREOFFICE is set but soffice was not found'
+    result = run('sample.md', '-o', 'sample.docx', '--toc', '--pdf', cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert 'sample.pdf' in result.stdout
+    reader = PdfReader(str(tmp_path / 'sample.pdf'))
+    assert len(reader.pages) >= 3  # front page, TOC, content
+    assert [item.title for item in reader.outline if not isinstance(item, list)][:1] == ['Sample code heading']
+    uris = [annotation.get_object().get('/A', {}).get('/URI') for page in reader.pages
+            for annotation in page.get('/Annots') or []]
+    assert 'https://en.wikipedia.org/wiki/Foo_(bar)' in uris
+    assert 'Page 1 of' in reader.pages[1].extract_text()

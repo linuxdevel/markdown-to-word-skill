@@ -274,7 +274,8 @@ def test_mismatched_delimiter_is_not_a_table(tmp_path):
 # --- Metadata --------------------------------------------------------------------
 
 def test_metadata_without_title_is_still_written(tmp_path):
-    out = converter.build_doc(args(tmp_path, [write(tmp_path, 'Body\n')], classification='Confidential'))
+    out = converter.build_doc(args(tmp_path, [write(tmp_path, 'Body\n')], classification='Confidential',
+                                   no_front_page=True))
     doc = Document(out)
     assert doc.paragraphs[0].text == 'Classification: Confidential'
     assert doc.core_properties.category == 'Confidential'
