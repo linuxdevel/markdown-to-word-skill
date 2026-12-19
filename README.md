@@ -5,8 +5,8 @@ This package contains an OpenCode/Claude-compatible skill for creating Microsoft
 ## Files
 
 - `skill.md` - reusable skill definition.
-- `AGENTS.md` - OpenCode agent instructions.
-- `CLAUDE.md` - Claude / Claude Code instructions.
+- `AGENTS.md` - agent instructions (single source for Claude, Claude Code, OpenCode, and any other agent).
+- `CLAUDE.md` - pointer to `AGENTS.md`.
 - `scripts/md_to_docx.py` - Markdown to Word conversion script.
 
 ## Quick start
